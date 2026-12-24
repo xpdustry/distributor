@@ -6,6 +6,7 @@ import com.xpdustry.foundation.plugin.BaseMindustryPlugin;
 import com.xpdustry.foundation.plugin.PluginFacade;
 import com.xpdustry.foundation.plugin.PluginListener;
 import com.xpdustry.foundation.plugin.PluginLogger;
+import com.xpdustry.foundation.scheduler.MindustryScheduler;
 import com.xpdustry.nucleus.concurrent.AsyncAwareScheduledTaskHandlerProcessor;
 import com.xpdustry.nucleus.concurrent.ConcurrentModule;
 import com.xpdustry.nucleus.config.ConfigModule;
@@ -48,7 +49,10 @@ public final class NucleusPlugin extends BaseMindustryPlugin {
     @Override
     public void onInit() {
         for (final var dependency : this.dependencies.resolveAll()) {
-            if (dependency instanceof PluginListener listener && !(dependency instanceof PluginFacade)) {
+            // Foundation already runs the listeners it shares with nucleus
+            if (dependency instanceof PluginListener listener
+                    && !(dependency instanceof PluginFacade)
+                    && !(dependency instanceof MindustryScheduler)) {
                 this.addListener(listener);
             }
         }
