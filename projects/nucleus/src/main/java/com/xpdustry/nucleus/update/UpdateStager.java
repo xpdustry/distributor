@@ -3,6 +3,7 @@ package com.xpdustry.nucleus.update;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -27,7 +28,7 @@ final class UpdateStager {
 
     private final JsonMapper json;
     private final int java;
-    private @Nullable String lastChecked;
+    private @Nullable String skipped;
 
     /// @param java the Java version the server runs
     UpdateStager(final JsonMapper json, final int java) {
@@ -45,21 +46,17 @@ final class UpdateStager {
             final @Nullable DistributionManifest current,
             final DistributionInfo installed)
             throws IOException, InterruptedException {
-        final var file = resolver.resolve(new ArtifactLocation.Maven(
-                DistributionManifest.ARTIFACT,
-                new ArtifactLocation.Version.Latest(channel == UpdateChannel.SNAPSHOT),
-                null,
-                "json"));
+        final var file = resolver.manifest(channel == UpdateChannel.SNAPSHOT);
         final var latest = DistributionManifest.read(this.json, file);
-        if (latest.commit().equals(this.lastChecked)) {
+        if (latest.commit().equals(this.skipped)) {
             return Optional.empty();
         }
         if (current != null && !latest.isNewerThan(current)) {
-            this.lastChecked = latest.commit();
+            this.skipped = latest.commit();
             return Optional.empty();
         }
         if (latest.java() > this.java) {
-            this.lastChecked = latest.commit();
+            this.skipped = latest.commit();
             throw new IncompatibleUpdateException("The update to " + latest + " needs Java " + latest.java()
                     + ", this server runs Java " + this.java);
         }
@@ -72,17 +69,13 @@ final class UpdateStager {
             if (Files.exists(live) && sha256(live).equals(plugin.sha256())) {
                 continue;
             }
-            final var jar = resolver.resolve(new ArtifactLocation.Maven(
-                    plugin.name(), new ArtifactLocation.Version.Exact(latest.version()), "plugin", "jar"));
-            files.put(live, matching(jar, plugin.sha256()));
+            files.put(live, resolver.plugin(plugin.name(), latest.version(), plugin.sha256()));
         }
         final var server = latest.mindustry();
         if (!installed.mindustry().equals(server.version())) {
-            final var jar = resolver.resolve(new ArtifactLocation.Remote(server.url(), "server-release.jar"));
-            files.put(installed.server(), matching(jar, server.sha256()));
+            files.put(installed.server(), resolver.file(server.url(), server.sha256()));
         }
 
-        this.lastChecked = latest.commit();
         return Optional.of(new StagedUpdate(latest, file, files));
     }
 
@@ -96,13 +89,6 @@ final class UpdateStager {
             }
         }
         return installed.mindustry().equals(manifest.mindustry().version());
-    }
-
-    private static Path matching(final Path file, final String sha256) throws IOException {
-        if (!sha256(file).equals(sha256)) {
-            throw new IOException(file.getFileName() + " does not match the distribution, retrying later");
-        }
-        return file;
     }
 
     /// The installed plugins of the distribution and their hard dependencies, the soft ones being left to the owner.
@@ -170,21 +156,46 @@ final class UpdateStager {
             final var replaced = new ArrayList<Path>();
             try {
                 for (final var entry : this.files.entrySet()) {
-                    Files.move(entry.getValue(), entry.getKey(), StandardCopyOption.ATOMIC_MOVE);
+                    moveAtomically(entry.getValue(), entry.getKey());
                     replaced.add(entry.getKey());
                 }
+                copyAtomically(this.file, current);
             } catch (final IOException e) {
                 for (final var live : replaced) {
                     final var backup = previous.resolve(live.getFileName());
                     if (Files.exists(backup)) {
-                        Files.copy(backup, live, StandardCopyOption.REPLACE_EXISTING);
+                        copyAtomically(backup, live);
                     } else {
-                        Files.delete(live);
+                        Files.deleteIfExists(live);
                     }
                 }
                 throw e;
             }
-            Files.copy(this.file, current, StandardCopyOption.REPLACE_EXISTING);
+        }
+
+        private static void moveAtomically(final Path source, final Path target) throws IOException {
+            try {
+                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (final AtomicMoveNotSupportedException e) {
+                // Staging and target can sit on different mounts (e.g. a volume and the container filesystem)
+                copyAtomically(source, target);
+                Files.delete(source);
+            }
+        }
+
+        private static void copyAtomically(final Path source, final Path target) throws IOException {
+            final var parent = target.getParent();
+            if (parent != null) {
+                Files.createDirectories(parent);
+            }
+            final var temp = Files.createTempFile(parent, target.getFileName().toString(), ".tmp");
+            try {
+                Files.copy(source, temp, StandardCopyOption.REPLACE_EXISTING);
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE);
+            } catch (final IOException e) {
+                Files.deleteIfExists(temp);
+                throw e;
+            }
         }
     }
 }

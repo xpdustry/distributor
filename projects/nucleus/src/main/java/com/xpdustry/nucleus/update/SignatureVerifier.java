@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 package com.xpdustry.nucleus.update;
 
+import com.xpdustry.foundation.plugin.PluginFacade;
+import com.xpdustry.nucleus.dependency.Inject;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Objects;
+import java.time.Duration;
 import org.bouncycastle.bcpg.KeyIdentifier;
 import org.bouncycastle.openpgp.PGPSignatureException;
 import org.bouncycastle.openpgp.api.OpenPGPCertificate;
@@ -15,49 +19,92 @@ import org.bouncycastle.openpgp.api.OpenPGPKeyReader;
 import org.bouncycastle.openpgp.api.OpenPGPSignature;
 import org.bouncycastle.util.encoders.Hex;
 
-/// Accepts the files signed by the pinned subkey of the pinned certificate.
+/// Accepts files signed by a valid subkey of the pinned certificate carrying the `repository@xpdustry.com` hashed
+/// notation for the expected repository.
 public final class SignatureVerifier {
 
     private static final String XPDUSTRY_FINGERPRINT = "FEDDDE64C064D93A5AB7FB9ECE816250EED518B5";
-    private static final String MONOREPO_SIGNER_FINGERPRINT = "D9445182EAFC38CEA25BF08357A09F6F5F7D0D5A";
+    private static final URI XPDUSTRY_WKD =
+            URI.create("https://xpdustry.com/.well-known/openpgpkey/hu/t5s8ztdbon8yzntexy6oz5y48etqsnbb");
+    private static final String REPOSITORY_NOTATION = "repository@xpdustry.com";
+    private static final Duration TIMEOUT = Duration.ofSeconds(30);
 
-    private final OpenPGPCertificate certificate;
-    private final KeyIdentifier signer;
+    private final HttpClient http;
+    private final String fingerprint;
+    private final String repository;
+    private final URI source;
 
-    SignatureVerifier(final String certificate, final String fingerprint, final String signer) throws IOException {
-        this.certificate = new OpenPGPKeyReader().parseCertificate(certificate);
-        if (!this.certificate.getKeyIdentifier().matchesExplicit(identifier(fingerprint))) {
-            throw new IllegalArgumentException("The certificate is not the one of " + fingerprint);
-        }
-        this.signer = identifier(signer);
+    @Inject
+    public SignatureVerifier(final HttpClient http, final PluginFacade plugin) {
+        this(http, XPDUSTRY_FINGERPRINT, plugin.metadata().repository(), XPDUSTRY_WKD);
     }
 
-    static SignatureVerifier xpdustry() throws IOException {
-        try (final InputStream certificate =
-                Objects.requireNonNull(SignatureVerifier.class.getResourceAsStream("KEYS.asc"))) {
-            return new SignatureVerifier(
-                    new String(certificate.readAllBytes(), StandardCharsets.UTF_8),
-                    XPDUSTRY_FINGERPRINT,
-                    MONOREPO_SIGNER_FINGERPRINT);
-        }
+    SignatureVerifier(final HttpClient http, final String fingerprint, final String repository, final URI source) {
+        this.http = http;
+        this.fingerprint = fingerprint;
+        this.repository = repository;
+        this.source = source;
     }
 
-    boolean verify(final Path file, final Path signature) throws IOException {
+    /// Returns whether a subkey of this repository signed the file, according to the certificate currently published.
+    ///
+    /// The certificate is fetched every time, so rotations and revocations apply without updating the server first.
+    ///
+    /// @throws IOException if the certificate is unavailable, or is not the pinned one
+    boolean verify(final Path file, final Path signature) throws IOException, InterruptedException {
+        final var certificate = this.fetchCertificate();
         try (final var data = Files.newInputStream(file);
                 final var signatures = Files.newInputStream(signature)) {
-            // The processor drops the signatures of keys outside the certificate, and checks the others
+            // The processor drops signatures of keys outside the certificate, and checks the others
             for (final var candidate : new OpenPGPDetachedSignatureProcessor()
-                    .addVerificationCertificate(this.certificate)
+                    .addVerificationCertificate(certificate)
                     .addSignatures(signatures)
                     .process(data)) {
-                // Any subkey of the certificate yields a valid signature, so the signer must be checked too
                 final var issuer = candidate.getIssuer();
-                if (issuer != null && issuer.getKeyIdentifier().matchesExplicit(this.signer) && isValid(candidate)) {
+                if (issuer != null
+                        && !issuer.isPrimaryKey()
+                        && isValid(candidate)
+                        && this.matchesRepository(issuer, candidate)) {
                     return true;
                 }
             }
             return false;
         }
+    }
+
+    private OpenPGPCertificate fetchCertificate() throws IOException, InterruptedException {
+        final var response = this.http.send(
+                HttpRequest.newBuilder(this.source).timeout(TIMEOUT).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        if (response.statusCode() != 200) {
+            throw new IOException("Failed to fetch the signing certificate from " + this.source + " (status_code="
+                    + response.statusCode() + ")");
+        }
+        final var certificate = new OpenPGPKeyReader().parseCertificate(response.body());
+        if (certificate == null
+                || !certificate.getKeyIdentifier().matchesExplicit(new KeyIdentifier(Hex.decode(this.fingerprint)))) {
+            throw new IOException("The certificate at " + this.source + " is not the one of " + this.fingerprint);
+        }
+        return certificate;
+    }
+
+    private boolean matchesRepository(
+            final OpenPGPCertificate.OpenPGPComponentKey issuer,
+            final OpenPGPSignature.OpenPGPDocumentSignature candidate) {
+        final var binding = issuer.getCertification(candidate.getCreationTime());
+        if (binding == null) {
+            return false;
+        }
+        final var hashed = binding.getSignature().getHashedSubPackets();
+        if (hashed == null) {
+            return false;
+        }
+        for (final var notation : hashed.getNotationDataOccurrences(REPOSITORY_NOTATION)) {
+            if (notation.isHumanReadable() && this.repository.equals(notation.getNotationValue())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isValid(final OpenPGPSignature.OpenPGPDocumentSignature signature) {
@@ -66,9 +113,5 @@ public final class SignatureVerifier {
         } catch (final PGPSignatureException e) {
             return false;
         }
-    }
-
-    private static KeyIdentifier identifier(final String fingerprint) {
-        return new KeyIdentifier(Hex.decode(fingerprint));
     }
 }

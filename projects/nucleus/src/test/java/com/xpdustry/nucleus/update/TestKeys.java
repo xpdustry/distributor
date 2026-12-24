@@ -11,31 +11,33 @@ import org.bouncycastle.openpgp.PGPException;
 import org.bouncycastle.openpgp.api.OpenPGPDetachedSignatureGenerator;
 import org.bouncycastle.openpgp.api.OpenPGPKeyReader;
 
-/// The throwaway keys of the tests, made with gpg: a certificate with a trusted, another and a revoked signing subkey.
+/// Throwaway GPG keys for tests: a certificate with signing subkeys tagged for `xpdustry/monorepo`,
+/// `xpdustry/nohorny`, an untagged subkey, a compromised revoked subkey, and a rotated subkey.
 final class TestKeys {
 
-    static final String FINGERPRINT = "353BFB2CB1BC1C7E8D2E9A602AC104437A28A8E0";
-    static final String TRUSTED_SIGNER = "69DD175162420D3DA5F98578ACB90962AC50C7FF";
-    static final String REVOKED_SIGNER = "C70698FA7A085362599D30B79F65758E3C842765";
+    static final String FINGERPRINT = "EF47D4688EEDC01609C8195FBDD692BF20622318";
+    static final String REPOSITORY = "xpdustry/monorepo";
     static final String TRUSTED_SIGNING_KEY = "trusted-signing-key.asc";
     static final String OTHER_SIGNING_KEY = "other-signing-key.asc";
+    static final String UNTAGGED_SIGNING_KEY = "untagged-signing-key.asc";
+    static final String ROTATED_SIGNING_KEY = "rotated-signing-key.asc";
 
     private TestKeys() {}
 
-    static String resource(final String name) throws IOException {
+    static byte[] bytes(final String name) throws IOException {
         try (final InputStream input = Objects.requireNonNull(TestKeys.class.getResourceAsStream(name))) {
-            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+            return input.readAllBytes();
         }
     }
 
-    static SignatureVerifier verifier(final String signer) throws IOException {
-        return new SignatureVerifier(resource("certificate.asc"), FINGERPRINT, signer);
+    static String resource(final String name) throws IOException {
+        return new String(bytes(name), StandardCharsets.UTF_8);
     }
 
     /// Signs the file with the given key, next to it.
     static Path sign(final Path file, final String key) throws IOException, PGPException {
         final var signer =
-                new OpenPGPDetachedSignatureGenerator().addSigningKey(new OpenPGPKeyReader().parseKey(resource(key)));
+                new OpenPGPDetachedSignatureGenerator().addSigningKey(new OpenPGPKeyReader().parseKey(bytes(key)));
         try (final var input = Files.newInputStream(file)) {
             final var signature = file.resolveSibling(file.getFileName() + ".asc");
             Files.writeString(signature, signer.sign(input).getFirst().toAsciiArmoredString());

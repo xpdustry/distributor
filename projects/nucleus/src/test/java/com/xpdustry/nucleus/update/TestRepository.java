@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -32,7 +33,13 @@ final class TestRepository implements AutoCloseable {
                 new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
                 root.toAbsolutePath(),
                 SimpleFileServer.OutputLevel.NONE);
+        Files.write(this.root.resolve("certificate.asc"), TestKeys.bytes("certificate.asc"));
         this.server.start();
+    }
+
+    SignatureVerifier verifier(final HttpClient http) {
+        return new SignatureVerifier(
+                http, TestKeys.FINGERPRINT, TestKeys.REPOSITORY, URI.create(this.uri() + "/certificate.asc"));
     }
 
     URI uri() {

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
 package com.xpdustry.nucleus.update;
 
-import com.xpdustry.nucleus.version.MindustryVersion;
 import com.xpdustry.nucleus.version.NucleusVersion;
 import java.io.IOException;
-import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,7 +34,7 @@ final class ArtifactResolverTest {
         this.resolver = new ArtifactResolver(
                 this.http,
                 this.repository.uri(),
-                TestKeys.verifier(TestKeys.TRUSTED_SIGNER),
+                this.repository.verifier(this.http),
                 this.directory.resolve("resolved"));
     }
 
@@ -47,45 +45,45 @@ final class ArtifactResolverTest {
     }
 
     @Test
-    void resolves_the_timestamped_file_of_a_snapshot() throws Exception {
+    void downloads_the_timestamped_files_of_a_snapshot() throws Exception {
         this.repository.publish(SNAPSHOT, TIMESTAMP, TestKeys.TRUSTED_SIGNING_KEY);
-        final var jar = this.resolver.resolve(this.nucleus());
-        assertThat(jar).hasFileName("nucleus-2026.10.1-" + TIMESTAMP + "-plugin.jar");
-        assertThat(jar).hasBinaryContent(SNAPSHOT.jar("nucleus"));
-        assertThat(jar.resolveSibling(jar.getFileName() + ".asc")).doesNotExist();
+        assertThat(this.resolver.manifest(true)).hasFileName("monorepo-distribution-2026.10.1-" + TIMESTAMP + ".json");
+        assertThat(this.nucleus(SNAPSHOT.jar("nucleus")))
+                .hasFileName("nucleus-2026.10.1-" + TIMESTAMP + "-plugin.jar")
+                .hasBinaryContent(SNAPSHOT.jar("nucleus"));
     }
 
     @Test
-    void refuses_a_tampered_file() throws Exception {
+    void refuses_a_tampered_manifest() throws Exception {
         this.repository.publish(SNAPSHOT, TIMESTAMP, TestKeys.TRUSTED_SIGNING_KEY);
-        Files.writeString(this.repository.jar(SNAPSHOT, "nucleus", TIMESTAMP), "a malicious nucleus");
-        assertThatThrownBy(() -> this.resolver.resolve(this.nucleus()))
+        Files.writeString(this.resolver.manifest(true), "");
+        final var published = this.directory
+                .resolve("repository/snapshots/com/xpdustry/monorepo-distribution/2026.10.1-SNAPSHOT")
+                .resolve("monorepo-distribution-2026.10.1-" + TIMESTAMP + ".json");
+        Files.writeString(published, "a malicious manifest");
+        assertThatThrownBy(() -> this.resolver.manifest(true))
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining("is not signed by xpdustry");
-        assertThat(this.directory.resolve("resolved")).isEmptyDirectory();
     }
 
     @Test
-    void refuses_a_missing_artifact() {
-        assertThatThrownBy(() -> this.resolver.resolve(this.nucleus()))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("No file published");
-    }
-
-    @Test
-    void resolves_a_remote_file_as_is() throws Exception {
+    void refuses_a_tampered_jar() throws Exception {
         this.repository.publish(SNAPSHOT, TIMESTAMP, TestKeys.TRUSTED_SIGNING_KEY);
-        final var uri = URI.create(this.repository.uri() + "/github/v160.7/server-release.jar");
-        assertThat(this.resolver.resolve(new ArtifactLocation.Remote(uri, "server.jar")))
-                .hasFileName("server.jar")
-                .hasBinaryContent(TestDistribution.server(new MindustryVersion(160, 7)));
+        Files.writeString(this.repository.jar(SNAPSHOT, "nucleus", TIMESTAMP), "a malicious nucleus");
+        assertThatThrownBy(() -> this.nucleus(SNAPSHOT.jar("nucleus")))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("does not match the distribution");
     }
 
-    private ArtifactLocation nucleus() {
-        return new ArtifactLocation.Maven(
-                "nucleus",
-                new ArtifactLocation.Version.Exact(new NucleusVersion("2026.10.1-SNAPSHOT")),
-                "plugin",
-                "jar");
+    @Test
+    void refuses_a_missing_distribution() {
+        assertThatThrownBy(() -> this.resolver.manifest(false))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("No distribution is published");
+    }
+
+    private Path nucleus(final byte[] content) throws IOException, InterruptedException {
+        return this.resolver.plugin(
+                "nucleus", new NucleusVersion("2026.10.1-SNAPSHOT"), TestDistribution.sha256(content));
     }
 }

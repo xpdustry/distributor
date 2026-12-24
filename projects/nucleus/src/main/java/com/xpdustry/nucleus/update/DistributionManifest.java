@@ -14,6 +14,8 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 /// The files a server runs for a build of the monorepo, published by its CI as `com.xpdustry:monorepo-distribution`.
+///
+/// Read by the servers already deployed: fields can be added, never renamed or removed.
 record DistributionManifest(
         NucleusVersion version, String commit, Instant committed, int java, Server mindustry, List<Plugin> plugins) {
 

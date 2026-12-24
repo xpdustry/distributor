@@ -138,13 +138,11 @@ final class UpdateStagerTest {
         this.publish(NEXT);
         final var jar = this.repository.jar(NEXT, "nucleus", TIMESTAMP);
         Files.writeString(jar, "a nucleus from another build");
-        TestKeys.sign(jar, TestKeys.TRUSTED_SIGNING_KEY);
         assertThatThrownBy(() -> this.stage(UpdateChannel.RELEASE, CURRENT))
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining("does not match the distribution");
 
         Files.write(jar, NEXT.jar("nucleus"));
-        TestKeys.sign(jar, TestKeys.TRUSTED_SIGNING_KEY);
         assertThat(this.stage(UpdateChannel.RELEASE, CURRENT)).isPresent();
     }
 
@@ -154,13 +152,6 @@ final class UpdateStagerTest {
         assertThatThrownBy(() -> this.stage(UpdateChannel.RELEASE, CURRENT))
                 .isInstanceOf(IncompatibleUpdateException.class)
                 .hasMessageContaining("needs Java 26");
-        assertThat(this.stage(UpdateChannel.RELEASE, CURRENT)).isEmpty();
-    }
-
-    @Test
-    void skips_the_distribution_it_already_checked() throws Exception {
-        this.publish(NEXT);
-        assertThat(this.stage(UpdateChannel.RELEASE, CURRENT)).isPresent();
         assertThat(this.stage(UpdateChannel.RELEASE, CURRENT)).isEmpty();
     }
 
@@ -184,8 +175,7 @@ final class UpdateStagerTest {
         final var staging = this.directory.resolve("staging");
         UpdateStager.clear(staging);
         return this.stager.stage(
-                new ArtifactResolver(
-                        this.http, this.repository.uri(), TestKeys.verifier(TestKeys.TRUSTED_SIGNER), staging),
+                new ArtifactResolver(this.http, this.repository.uri(), this.repository.verifier(this.http), staging),
                 channel,
                 current == null ? null : current.manifest(this.repository.uri()),
                 this.installed);

@@ -36,7 +36,3 @@ tasks.shadowJar {
     // Lists the JCA providers of BouncyCastle, which the minimization drops as the updater never uses them
     exclude("META-INF/services/java.security.Provider")
 }
-
-tasks.processResources {
-    from(layout.settingsDirectory.file("KEYS.asc")) { into("com/xpdustry/nucleus/update") }
-}

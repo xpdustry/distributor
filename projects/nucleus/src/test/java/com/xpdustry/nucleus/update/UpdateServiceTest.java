@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MIT
 package com.xpdustry.nucleus.update;
 
-import com.xpdustry.foundation.event.EventPublisher;
-import com.xpdustry.foundation.event.EventPublisherImpl;
-import com.xpdustry.foundation.event.EventSubscription;
 import com.xpdustry.foundation.plugin.PluginFacade;
 import com.xpdustry.foundation.plugin.PluginLogger;
 import com.xpdustry.foundation.plugin.PluginMetadata;
@@ -19,11 +16,10 @@ import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import mindustry.gen.Groups;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -45,18 +41,15 @@ final class UpdateServiceTest {
 
     private final HttpClient http = HttpClient.newHttpClient();
     private final MindustrySchedulerImpl scheduler = new MindustrySchedulerImpl(() -> 0L);
-    private final EventPublisherImpl publisher = new EventPublisherImpl();
     private final AtomicInteger restarts = new AtomicInteger();
-    private final List<UpdateStagedEvent> events = new ArrayList<>();
     private TestRepository repository;
-    private EventSubscription subscription;
     private @Nullable TestApplication application;
 
     @BeforeEach
     void setup() throws IOException {
         MindustryThread.captureMainThread();
+        Groups.init();
         this.repository = new TestRepository(this.directory.resolve("repository"));
-        this.subscription = this.publisher.subscribe(new TestPlugin(), UpdateStagedEvent.class, this.events::add);
     }
 
     @AfterEach
@@ -64,41 +57,41 @@ final class UpdateServiceTest {
         if (this.application != null) {
             this.application.close();
         }
-        this.subscription.unsubscribe();
         this.repository.close();
         this.http.close();
         MindustryThread.clear();
     }
 
     @Test
-    void stages_an_update_then_applies_it() throws Exception {
+    void restarts_into_an_update_when_nobody_is_playing() throws Exception {
         final var installed = this.install(CURRENT);
         final var updates = this.start(Optional.of(installed), UpdateChannel.RELEASE);
         this.publish(NEXT);
 
         assertThat(updates.check()).isInstanceOf(UpdateService.Check.Staged.class);
-        assertThat(updates.staged())
-                .hasValue(NEXT.manifest(this.repository.uri()).toString());
-        assertThat(this.events).isEmpty();
+        assertThat(this.restarts).hasValue(0);
         this.scheduler.onTick();
-        assertThat(this.events).hasSize(1);
 
-        assertThat(updates.apply()).isTrue();
         assertThat(this.restarts).hasValue(1);
         assertThat(installed.plugins().get("nucleus")).hasBinaryContent(NEXT.jar("nucleus"));
         assertThat(this.directory.resolve("plugin").resolve("update").resolve("current.json"))
                 .exists();
+        assertThat(updates.apply()).isFalse();
+        assertThat(this.restarts).hasValue(1);
     }
 
     @Test
-    void applies_an_update_once() throws Exception {
-        final var updates = this.start(Optional.of(this.install(CURRENT)), UpdateChannel.RELEASE);
+    void retries_an_update_it_failed_to_install() throws Exception {
+        final var installed = this.install(CURRENT);
+        final var updates = this.start(Optional.of(installed), UpdateChannel.RELEASE);
         this.publish(NEXT);
         updates.check();
+        // A directory in place of the file makes recording the distribution fail
+        Files.createDirectories(this.directory.resolve("plugin/update/current.json/blocker"));
 
-        assertThat(updates.apply()).isTrue();
         assertThat(updates.apply()).isFalse();
-        assertThat(this.restarts).hasValue(1);
+        assertThat(installed.plugins().get("nucleus")).hasBinaryContent(CURRENT.jar("nucleus"));
+        assertThat(updates.check()).isInstanceOf(UpdateService.Check.Staged.class);
     }
 
     @Test
@@ -108,7 +101,6 @@ final class UpdateServiceTest {
 
         assertThat(updates.check()).isInstanceOf(UpdateService.Check.UpToDate.class);
         this.scheduler.onTick();
-        assertThat(this.events).isEmpty();
         assertThat(updates.apply()).isFalse();
         assertThat(this.restarts).hasValue(0);
     }
@@ -128,12 +120,11 @@ final class UpdateServiceTest {
 
     private UpdateService start(final Optional<DistributionInfo> installed, final UpdateChannel channel)
             throws IOException {
-        final var verifier = TestKeys.verifier(TestKeys.TRUSTED_SIGNER);
+        final var verifier = this.repository.verifier(this.http);
         this.application = TestApplication.start(this.directory.resolve("plugin"), binder -> {
             binder.bind(HttpClient.class, this.http);
             binder.bind(PluginFacade.class, new TestPlugin());
             binder.bind(MindustryScheduler.class, this.scheduler);
-            binder.bind(EventPublisher.class, this.publisher);
             binder.bind(RestartService.class, this.restarts::incrementAndGet);
             binder.bind(SignatureVerifier.class, verifier);
             binder.bind(DistributionInfoProvider.class, () -> installed);

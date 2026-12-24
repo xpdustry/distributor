@@ -18,12 +18,12 @@ import java.util.List;
 import java.util.Optional;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
+import org.jspecify.annotations.Nullable;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.xml.sax.SAXException;
 
-/// Downloads the files of an update into a directory, the ones of the xpdustry repository once verified to be signed
-/// by xpdustry.
+/// Downloads the distributions: the manifest is signed by xpdustry, and vouches for the other files with their sha256.
 final class ArtifactResolver {
 
     private static final Duration TIMEOUT = Duration.ofMinutes(1);
@@ -41,53 +41,65 @@ final class ArtifactResolver {
         this.directory = directory;
     }
 
-    /// @throws IOException if the file is missing, or not signed by xpdustry
-    Path resolve(final ArtifactLocation location) throws IOException, InterruptedException {
-        Files.createDirectories(this.directory);
-        return switch (location) {
-            case ArtifactLocation.Remote remote -> this.download(remote.uri(), remote.name());
-            case ArtifactLocation.Maven maven -> {
-                final var uri = this.locate(maven).orElseThrow(() -> new IOException("No file published for " + maven));
-                final var name = uri.getPath().substring(uri.getPath().lastIndexOf('/') + 1);
-                final var file = this.download(uri, name);
-                final var signature = this.download(URI.create(uri + ".asc"), name + ".asc");
-                final var signed = this.verifier.verify(file, signature);
-                Files.delete(signature);
-                if (!signed) {
-                    Files.delete(file);
-                    throw new IOException("The file at " + uri + " is not signed by xpdustry");
-                }
-                yield file;
-            }
-        };
+    /// Downloads the latest distribution manifest of the channel.
+    ///
+    /// @throws IOException if there is none, or it is not signed by xpdustry
+    Path manifest(final boolean snapshots) throws IOException, InterruptedException {
+        final var artifact = DistributionManifest.ARTIFACT;
+        final var version = this.latest(artifact, snapshots);
+        final var uri = version.isEmpty() ? Optional.<URI>empty() : this.locate(artifact, version.get(), null, "json");
+        if (uri.isEmpty()) {
+            throw new IOException("No distribution is published");
+        }
+        final var file = this.download(uri.get());
+        final var signature = this.download(URI.create(uri.get() + ".asc"));
+        if (!this.verifier.verify(file, signature)) {
+            throw new IOException("The file at " + uri.get() + " is not signed by xpdustry");
+        }
+        return file;
     }
 
-    private Optional<URI> locate(final ArtifactLocation.Maven location) throws IOException, InterruptedException {
-        final var version = switch (location.version()) {
-            case ArtifactLocation.Version.Exact exact -> Optional.of(exact.version());
-            case ArtifactLocation.Version.Latest latest -> this.latest(location.artifact(), latest.snapshot());
-        };
-        if (version.isEmpty()) {
-            return Optional.empty();
+    /// Downloads the plugin jar of that version, published as the classifier "plugin" of the artifact of its name.
+    Path plugin(final String name, final NucleusVersion version, final String sha256)
+            throws IOException, InterruptedException {
+        final var uri = this.locate(name, version, "plugin", "jar")
+                .orElseThrow(() -> new IOException("No jar published for " + name + " " + version));
+        return this.file(uri, sha256);
+    }
+
+    /// Downloads a file of the distribution.
+    ///
+    /// @throws IOException if it is unavailable, or does not have that sha256
+    Path file(final URI uri, final String sha256) throws IOException, InterruptedException {
+        final var file = this.download(uri);
+        if (!UpdateStager.sha256(file).equals(sha256)) {
+            throw new IOException(file.getFileName() + " does not match the distribution, retrying later");
         }
-        final var name = version.get().toString();
-        final var snapshot = version.get().snapshot();
-        if (!snapshot) {
-            return Optional.of(this.file(location, false, name, name));
+        return file;
+    }
+
+    private Optional<URI> locate(
+            final String artifact,
+            final NucleusVersion version,
+            final @Nullable String classifier,
+            final String extension)
+            throws IOException, InterruptedException {
+        final var name = version.toString();
+        if (!version.snapshot()) {
+            return Optional.of(this.uri(artifact, false, name, name, classifier, extension));
         }
         // The files of a snapshot are named after the time it was published
         final var metadata = this.fetchMetadata(
-                this.artifact(location.artifact(), true).addPathSegment(name).build());
+                this.artifact(artifact, true).addPathSegment(name).build());
         if (metadata.isEmpty()) {
             return Optional.empty();
         }
-        final var classifier = location.classifier() == null ? "" : location.classifier();
         final var nodes = metadata.get().getElementsByTagName("snapshotVersion");
         for (int i = 0; i < nodes.getLength(); i++) {
             final var node = (Element) nodes.item(i);
-            if (text(node, "classifier").equals(classifier)
-                    && text(node, "extension").equals(location.extension())) {
-                return Optional.of(this.file(location, true, name, text(node, "value")));
+            if (text(node, "classifier").equals(classifier == null ? "" : classifier)
+                    && text(node, "extension").equals(extension)) {
+                return Optional.of(this.uri(artifact, true, name, text(node, "value"), classifier, extension));
             }
         }
         return Optional.empty();
@@ -102,12 +114,13 @@ final class ArtifactResolver {
                         .max(Comparator.naturalOrder()));
     }
 
-    private Path download(final URI uri, final String name) throws IOException, InterruptedException {
-        final var target = this.directory.resolve(name);
+    private Path download(final URI uri) throws IOException, InterruptedException {
+        Files.createDirectories(this.directory);
+        final var path = uri.getPath();
+        final var target = this.directory.resolve(path.substring(path.lastIndexOf('/') + 1));
         final var response = this.http.send(
                 HttpRequest.newBuilder(uri).timeout(TIMEOUT).GET().build(), HttpResponse.BodyHandlers.ofFile(target));
         if (response.statusCode() != 200) {
-            Files.deleteIfExists(target);
             throw new IOException("Failed to download " + uri + " (status_code=" + response.statusCode() + ")");
         }
         return target;
@@ -121,12 +134,17 @@ final class ArtifactResolver {
                 .addPathSegment(artifact);
     }
 
-    private URI file(
-            final ArtifactLocation.Maven location, final boolean snapshots, final String version, final String file) {
-        final var classifier = location.classifier() == null ? "" : "-" + location.classifier();
-        return this.artifact(location.artifact(), snapshots)
+    private URI uri(
+            final String artifact,
+            final boolean snapshots,
+            final String version,
+            final String file,
+            final @Nullable String classifier,
+            final String extension) {
+        final var suffix = classifier == null ? "" : "-" + classifier;
+        return this.artifact(artifact, snapshots)
                 .addPathSegment(version)
-                .addPathSegment(location.artifact() + "-" + file + classifier + "." + location.extension())
+                .addPathSegment(artifact + "-" + file + suffix + "." + extension)
                 .build();
     }
 

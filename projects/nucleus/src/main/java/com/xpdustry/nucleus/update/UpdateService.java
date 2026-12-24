@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 package com.xpdustry.nucleus.update;
 
-import com.xpdustry.foundation.event.EventPublisher;
+import com.xpdustry.foundation.annotation.EventHandler;
+import com.xpdustry.foundation.annotation.ScheduledTaskHandler;
 import com.xpdustry.foundation.plugin.PluginFacade;
 import com.xpdustry.foundation.plugin.PluginListener;
 import com.xpdustry.foundation.plugin.PluginLogger;
 import com.xpdustry.foundation.scheduler.MindustryScheduler;
 import com.xpdustry.foundation.scheduler.MindustryThread;
+import com.xpdustry.foundation.scheduler.MindustryTimeUnit;
+import com.xpdustry.nucleus.concurrent.Async;
 import com.xpdustry.nucleus.config.ConfigManager;
 import com.xpdustry.nucleus.config.ConfigPropertyKey;
 import com.xpdustry.nucleus.dependency.Inject;
@@ -15,12 +18,16 @@ import java.io.IOException;
 import java.net.http.HttpClient;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Optional;
+import java.time.Duration;
+import mindustry.game.EventType;
+import mindustry.gen.Call;
+import mindustry.gen.Groups;
+import mindustry.net.Administration;
 import org.jspecify.annotations.Nullable;
 import tools.jackson.databind.json.JsonMapper;
 
 /// Updates the Mindustry server and the monorepo plugins of this server to the latest distribution of the configured
-/// channel.
+/// channel, restarting into it when no game is interrupted.
 public final class UpdateService implements PluginListener {
 
     private final ConfigManager config;
@@ -29,7 +36,6 @@ public final class UpdateService implements PluginListener {
     private final PluginFacade plugin;
     private final PluginLogger logger;
     private final MindustryScheduler scheduler;
-    private final EventPublisher events;
     private final RestartService lifecycle;
     private final SignatureVerifier verifier;
     private final DistributionInfoProvider provider;
@@ -59,7 +65,6 @@ public final class UpdateService implements PluginListener {
             final PluginFacade plugin,
             final PluginLogger logger,
             final MindustryScheduler scheduler,
-            final EventPublisher events,
             final RestartService lifecycle,
             final SignatureVerifier verifier,
             final DistributionInfoProvider provider,
@@ -70,7 +75,6 @@ public final class UpdateService implements PluginListener {
         this.plugin = plugin;
         this.logger = logger;
         this.scheduler = scheduler;
-        this.events = events;
         this.lifecycle = lifecycle;
         this.verifier = verifier;
         this.provider = provider;
@@ -84,16 +88,16 @@ public final class UpdateService implements PluginListener {
         if (installed == null) {
             return;
         }
+        this.installed = installed;
         try {
             this.current = this.readCurrent(installed);
-            this.installed = installed;
         } catch (final IOException e) {
-            this.logger.warn("The updater is disabled, failed to read the current distribution", e);
+            this.logger.warn("Failed to read the current distribution, ignoring it", e);
         }
     }
 
-    /// Stages the latest distribution of the channel, publishing an [UpdateStagedEvent] on the main thread when there
-    /// is a new one. Blocks while downloading it.
+    /// Stages the latest distribution of the channel, then restarts into it, or tells the players it will. Blocks while
+    /// downloading it.
     ///
     /// @throws IncompatibleUpdateException once per distribution this server cannot run
     /// @throws IOException if the repository or its files are unavailable
@@ -128,16 +132,8 @@ public final class UpdateService implements PluginListener {
         this.staged = update.get();
         final var distribution = update.get().manifest().toString();
         this.logger.info("Staged the update to {}", distribution);
-        this.scheduler
-                .newTaskBuilder(this.plugin)
-                .execute(() -> this.events.publish(new UpdateStagedEvent(distribution)));
+        this.scheduler.newTaskBuilder(this.plugin).execute(this::onUpdateStaged);
         return new Check.Staged(distribution);
-    }
-
-    /// Returns the distribution staged by [#check()], applied on the next restart.
-    public Optional<String> staged() {
-        final var staged = this.staged;
-        return staged == null ? Optional.empty() : Optional.of(staged.manifest().toString());
     }
 
     /// Installs the staged update then restarts the server, on the main thread.
@@ -145,20 +141,69 @@ public final class UpdateService implements PluginListener {
     /// @return false if there is no staged update or it failed to install, the server keeps running then
     public boolean apply() {
         MindustryThread.checkIsMainThread("apply");
-        final var update = this.staged;
-        if (update == null) {
+        // Read before locking, a running check holds the lock for as long as it downloads
+        if (this.staged == null) {
             return false;
         }
-        this.staged = null;
+        // Locked, so a concurrent check does not clear the staged files while they are installed
+        synchronized (this) {
+            final var update = this.staged;
+            if (update == null) {
+                return false;
+            }
+            this.staged = null;
+            try {
+                update.install(this.directory.resolve("previous"), this.directory.resolve("current.json"));
+            } catch (final IOException e) {
+                this.logger.error("Failed to install the update, staying on the current distribution", e);
+                return false;
+            }
+            // A check running while the server stops must not stage it again
+            this.current = update.manifest();
+            this.logger.info("Restarting into {}", update.manifest());
+            this.lifecycle.restart();
+            return true;
+        }
+    }
+
+    @ScheduledTaskHandler(initialDelay = 1, delay = 5, unit = MindustryTimeUnit.MINUTES)
+    @Async
+    void onUpdateCheck() {
         try {
-            update.install(this.directory.resolve("previous"), this.directory.resolve("current.json"));
+            this.check();
+        } catch (final IncompatibleUpdateException e) {
+            this.logger.warn(String.valueOf(e.getMessage()));
         } catch (final IOException e) {
-            this.logger.error("Failed to install the update, staying on the current distribution", e);
-            return false;
+            this.logger.warn("Failed to check for updates", e);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
-        this.logger.info("Restarting into {}", update.manifest());
-        this.lifecycle.restart();
-        return true;
+    }
+
+    private void onUpdateStaged() {
+        if (Groups.player.isEmpty()) {
+            this.apply();
+        } else {
+            Call.sendMessage("[accent]An update is ready, the server will restart at the end of this game.");
+        }
+    }
+
+    @EventHandler
+    void onGameOver(final EventType.GameOverEvent event) {
+        // Shows the score, but restarts before the next game, which starts after roundExtraTime
+        final var delay = Math.clamp(Administration.Config.roundExtraTime.num() - 2, 0, 10);
+        this.scheduler
+                .newTaskBuilder(this.plugin)
+                .initialDelay(Duration.ofSeconds(delay))
+                .execute(this::apply);
+    }
+
+    @EventHandler
+    void onPlayerLeave(final EventType.PlayerLeave event) {
+        // The player is still in the group during the event
+        if (Groups.player.size() <= 1) {
+            this.apply();
+        }
     }
 
     private @Nullable DistributionManifest readCurrent(final DistributionInfo installed) throws IOException {
