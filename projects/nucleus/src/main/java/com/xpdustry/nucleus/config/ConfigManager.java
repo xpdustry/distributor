@@ -2,6 +2,7 @@
 package com.xpdustry.nucleus.config;
 
 import com.xpdustry.foundation.plugin.PluginListener;
+import com.xpdustry.foundation.plugin.PluginLogger;
 import com.xpdustry.nucleus.dependency.Inject;
 import java.io.IOException;
 import java.io.StringWriter;
@@ -16,14 +17,17 @@ public final class ConfigManager implements PluginListener {
 
     private final Map<String, Object> entries = new ConcurrentHashMap<>();
     private final @Nullable Path file;
+    private final @Nullable PluginLogger logger;
 
     @Inject
-    public ConfigManager(final Path directory) {
+    public ConfigManager(final Path directory, final PluginLogger logger) {
         this.file = directory.resolve("config.properties");
+        this.logger = logger;
     }
 
     public ConfigManager() {
         this.file = null;
+        this.logger = null;
     }
 
     @SuppressWarnings("unchecked")
@@ -46,14 +50,27 @@ public final class ConfigManager implements PluginListener {
     ///
     /// @throws IllegalArgumentException if the value is invalid for the key
     public <T> void save(final ConfigPropertyKey<T> key, final String value) throws IOException {
-        this.entries.put(key.name(), key.parse(value));
-        this.write();
+        this.update(key.name(), key.parse(value));
     }
 
     /// Resets the key to its default value and saves the config file.
     public void reset(final ConfigPropertyKey<?> key) throws IOException {
-        this.entries.remove(key.name());
-        this.write();
+        this.update(key.name(), null);
+    }
+
+    /// Changes the value of the key, null for its default, reverting it if the file cannot be saved.
+    private void update(final String name, final @Nullable Object value) throws IOException {
+        final var previous = value == null ? this.entries.remove(name) : this.entries.put(name, value);
+        try {
+            this.write();
+        } catch (final IOException e) {
+            if (previous == null) {
+                this.entries.remove(name);
+            } else {
+                this.entries.put(name, previous);
+            }
+            throw e;
+        }
     }
 
     @Override
@@ -72,7 +89,10 @@ public final class ConfigManager implements PluginListener {
         for (final var name : properties.stringPropertyNames()) {
             final var key = ConfigPropertyKey.all().get(name);
             if (key == null) {
-                throw new IllegalStateException("The key " + name + " is unused");
+                if (this.logger != null) {
+                    this.logger.warn("Ignoring unknown config key {}", name);
+                }
+                continue;
             }
             try {
                 this.entries.put(name, key.parse(properties.getProperty(name)));

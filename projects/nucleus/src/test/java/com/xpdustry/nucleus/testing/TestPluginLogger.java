@@ -4,7 +4,7 @@ package com.xpdustry.nucleus.testing;
 import com.xpdustry.foundation.plugin.PluginLogger;
 import java.util.Arrays;
 
-final class TestPluginLogger implements PluginLogger {
+public final class TestPluginLogger implements PluginLogger {
 
     @Override
     public void log(final Level level, final String message) {
